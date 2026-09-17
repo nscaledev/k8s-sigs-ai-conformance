@@ -10,6 +10,8 @@ Distributed AI workloads such as multi-node training jobs require all of their c
 
 This is especially critical for large-scale training jobs that may require dozens or hundreds of coordinated pods across multiple nodes with accelerators.
 
+Vendors may satisfy this requirement with a third-party gang scheduling solution (e.g. Kueue, Volcano) or, starting with Kubernetes 1.37, with the native, in-tree `scheduling.k8s.io/v1beta1` `PodGroup` API (Beta, gated by the `GenericWorkload` feature gate), which lets a Pod join a standalone `PodGroup` directly via `spec.schedulingGroup.podGroupName` and has the kube-scheduler apply gang (all-or-nothing) semantics natively. The native path is an optional alternative alongside the third-party path, not a replacement for it: this KAR's graduation criteria already has "Kubernetes core APIs must be GA" checked, and `scheduling.k8s.io/v1beta1` is Beta, not GA, so the third-party path remains available and unchanged.
+
 ## Graduation Criteria
 
 **SHOULD**
@@ -37,9 +39,13 @@ The test verifies that a gang scheduling solution running on the platform enforc
 
 3. **Cleanup**: Delete the test workload and verify resources are released.
 
+By default (`-gang-mechanism=job-labels`), the workload is a plain `batch/v1.Job` with vendor-configurable labels (`-gang-job-labels`) in a vendor-preconfigured namespace (`-gang-scheduler-namespace`), mediated by whichever third-party gang scheduler the vendor installed. Passing the explicit `-gang-mechanism=native-api` flag instead exercises the native `scheduling.k8s.io/v1beta1` `PodGroup` API: the test creates a standalone `PodGroup` with a gang scheduling policy and a Job whose pods join it via `spec.schedulingGroup.podGroupName`, and fails with an environment error if the API is not discoverable. See the "Gang Scheduling" section of `test/README.md` for the native path's resource footprint and capacity precondition.
+
 ## Implementation History
 
 2026-03-12: KAR created
+
+2026-09-17: Added the native `scheduling.k8s.io/v1beta1` `PodGroup` API (Kubernetes 1.37+, `GenericWorkload` feature gate) as an explicit-opt-in alternative mechanism alongside the existing third-party (Kueue/Volcano/etc.) path, via a new `-gang-mechanism` flag.
 
 ## Related KARs
 
