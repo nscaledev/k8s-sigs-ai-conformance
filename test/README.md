@@ -34,6 +34,16 @@ go test -v -short ./test
 | `TestGangScheduling` | Gang Scheduling | MUST |
 | `TestAcceleratorClusterAutoscaling` | Effective Cluster Autoscaling for Accelerators | MUST |
 
+### Gang Scheduling
+
+By default, `TestGangScheduling` exercises the generic, third-party mechanism: it submits a plain `batch/v1.Job` carrying the labels/annotations configured via `-gang-job-labels` into the namespace configured via `-gang-scheduler-namespace` (or a generated one), relying on a gang scheduler you installed (e.g. Kueue, Volcano) to enforce all-or-nothing placement. This is unchanged and requires no new flags.
+
+Kubernetes 1.37+ clusters can instead opt in to the native, in-tree `scheduling.k8s.io/v1beta1` `PodGroup` mechanism by passing `-gang-mechanism=native-api`. This is an explicit opt-in only — `-gang-mechanism` defaults to `job-labels` and never auto-detects the native API, so no existing invocation changes behavior. `-gang-mechanism=native-api` is mutually exclusive with `-gang-job-labels`: setting both is an error rather than silently ignoring the labels. The native path requires a Kubernetes 1.37+ cluster with the `GenericWorkload` feature gate explicitly enabled on the **apiserver, controller-manager, and scheduler** — the three components are gated independently, and Beta does not imply default-on, so the test fails with an environment error if `scheduling.k8s.io/v1beta1` `podgroups` is not discoverable.
+
+Note the native negative case has a different resource footprint than the third-party path: instead of the Job staying suspended with no Pod objects, the Job controller creates all of the (Pending) Pods up front and the gang-scheduling all-or-nothing decision happens at the scheduler, so cleanup deletes that many real Pod objects.
+
+Unlike the third-party path, where the vendor's own queue quota (e.g. a Kueue ClusterQueue) guarantees the negative case's gang can't fit, the native PodGroup API has no quota mechanism of its own. Before submitting the native negative gang, the test therefore sums Ready-node allocatable CPU, memory, and pod slots across the cluster and fails with an environment error only if all three are enough to fit the whole gang, since a cluster that large would legitimately schedule it and produce a misleading "partial scheduling detected" failure.
+
 ### Accelerator Cluster Autoscaling
 
 The autoscaling test observes a preconfigured accelerator pool. The test requires an explicit `-autoscaler-node-pool-label` flag and is **skipped by default** if the flag is unset. 

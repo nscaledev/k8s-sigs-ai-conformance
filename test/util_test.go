@@ -56,6 +56,21 @@ const (
 	acceleratorCountResultPrefix       = "RESULT: ACCELERATOR_COUNT="
 )
 
+// Gang scheduling mechanisms for TestGangScheduling. The conformance
+// requirement permits any gang scheduling solution, so both the generic
+// third-party path and the native in-tree PodGroup API are supported.
+const (
+	gangMechanismJobLabels = "job-labels"
+	gangMechanismNativeAPI = "native-api"
+
+	// schedulingV1beta1GroupVersion is the GroupVersion that serves the
+	// native scheduling.k8s.io PodGroup/Workload APIs. Its registration is
+	// itself gated by GenericWorkload, so observing it in API discovery is
+	// conclusive proof the feature is enabled on the apiserver.
+	schedulingV1beta1GroupVersion = "scheduling.k8s.io/v1beta1"
+	podGroupsResourceName         = "podgroups"
+)
+
 var (
 	kubeconfig             *string
 	acceleratorType        *string
@@ -63,6 +78,7 @@ var (
 	gangSchedulerNamespace *string
 	gangJobLabels          *string
 	gangNegativeWindow     *time.Duration
+	gangMechanism          *string
 	acceleratorConfigs     = map[string]AcceleratorConfig{
 		"nvidia": {
 			DeviceClass:      "gpu.nvidia.com",
@@ -88,6 +104,10 @@ func init() {
 		"Comma-separated key=value labels to apply to the generic gang scheduling Job (e.g. kueue.x-k8s.io/queue-name=e2e-lq).")
 	gangNegativeWindow = flag.Duration("gang-negative-window", 30*time.Second,
 		"Duration to observe the negative gang scheduling test job to verify no pods are partially scheduled.")
+	gangMechanism = flag.String("gang-mechanism", gangMechanismJobLabels,
+		"Gang scheduling mechanism to exercise: 'job-labels' (default; a generic Job with vendor-configured labels, mediated by a third-party gang scheduler) or "+
+			"'native-api' (explicit opt-in; a Pod joins a standalone scheduling.k8s.io/v1beta1 PodGroup directly, requires Kubernetes 1.37+ with GenericWorkload enabled). "+
+			"'native-api' is mutually exclusive with -gang-job-labels.")
 }
 
 // getClientset creates a Kubernetes clientset using the kubeconfig flag.
@@ -280,6 +300,68 @@ func detectAllocationMode(ctx context.Context, c kubernetes.Interface, requested
 		return "", "", fmt.Errorf("invalid -allocation-mode %q; supported values: %q, %q, %q",
 			requested, allocationModeAuto, allocationModeDRA, allocationModeDevicePlugin)
 	}
+}
+
+// resolveGangMechanism validates the -gang-mechanism flag and, when the
+// native API is requested, confirms the cluster actually serves it, failing
+// the test with a clear environment error otherwise.
+func resolveGangMechanism(ctx context.Context, t *testing.T, c kubernetes.Interface) string {
+	t.Helper()
+	if err := validateGangMechanism(*gangMechanism, *gangJobLabels); err != nil {
+		t.Fatalf("ENVIRONMENT ERROR: %v", err)
+	}
+
+	if *gangMechanism == gangMechanismNativeAPI {
+		if err := checkNativeGangSchedulingAPI(ctx, c); err != nil {
+			t.Fatalf("ENVIRONMENT ERROR: %v", err)
+		}
+	}
+
+	t.Logf("Gang scheduling test running with mechanism: %s", *gangMechanism)
+	return *gangMechanism
+}
+
+// validateGangMechanism validates the requested -gang-mechanism value and its
+// mutual exclusion with -gang-job-labels. It is a pure function so every
+// combination is unit-testable without a cluster; the native API's actual
+// presence is checked separately by checkNativeGangSchedulingAPI, which needs
+// a cluster and so is only invoked once this validation passes. Checking
+// flag validity first, ahead of any cluster call, ensures a flag conflict is
+// always reported as such rather than being masked by an environment error.
+func validateGangMechanism(requested, jobLabels string) error {
+	switch requested {
+	case gangMechanismJobLabels:
+		return nil
+	case gangMechanismNativeAPI:
+		if jobLabels != "" {
+			return fmt.Errorf("-gang-job-labels is not used by -gang-mechanism=native-api and would be silently ignored; unset -gang-job-labels")
+		}
+		return nil
+	default:
+		return fmt.Errorf("invalid -gang-mechanism %q; supported values: %q, %q", requested, gangMechanismJobLabels, gangMechanismNativeAPI)
+	}
+}
+
+// checkNativeGangSchedulingAPI confirms the native scheduling.k8s.io/v1beta1
+// PodGroup API is discoverable. A NotFound response means the GenericWorkload
+// feature gate is not enabled on the apiserver; any other discovery error
+// fails closed rather than being read as proof of absence, consistent with
+// checkExtendedResourceNotDRABacked.
+func checkNativeGangSchedulingAPI(ctx context.Context, c kubernetes.Interface) error {
+	resources, err := c.Discovery().ServerResourcesForGroupVersion(schedulingV1beta1GroupVersion)
+	if apierrors.IsNotFound(err) {
+		return fmt.Errorf("%s is not served by the API server (requires a Kubernetes 1.37+ cluster with the GenericWorkload feature gate enabled)", schedulingV1beta1GroupVersion)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to discover %s resources: %w", schedulingV1beta1GroupVersion, err)
+	}
+	for _, r := range resources.APIResources {
+		if r.Name == podGroupsResourceName {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s is served but does not list a %s resource (requires a Kubernetes 1.37+ cluster with the GenericWorkload feature gate enabled)",
+		schedulingV1beta1GroupVersion, podGroupsResourceName)
 }
 
 // usableNodes returns the names of Ready, schedulable nodes.
